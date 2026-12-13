@@ -64,6 +64,11 @@ static WITH_FG: AtomicBool = AtomicBool::new(false);
 /// Default 1.9 deg keeps `nvngx_latewarp.dll` on its clean single-pass gather kernel (<2.0 deg).
 static MAX_DEG_BITS: AtomicU32 = AtomicU32::new(1.9f32.to_bits());
 static INPUT_DELAY_MS_BITS: AtomicU32 = AtomicU32::new(0.0f32.to_bits());
+/// Debug: multiplies the fitted third-person orbit offset (and its shift
+/// limit), `LARP_FRAME_WARP_ORBIT_SCALE`, 0 to 10. 0 = turn in place, as
+/// before the orbit fit; 5 = exaggerated, to see whether the runtime moves
+/// the picture for the camera's translation at all.
+static ORBIT_SCALE_BITS: AtomicU32 = AtomicU32::new(1.0f32.to_bits());
 
 /// Lock states:
 /// - `BLOCK_LOCKED`: set by `mouselook` when `LookInputBlock` locks camera look (cutscenes/minigames).
@@ -117,6 +122,14 @@ pub fn init_from_env() {
             && ms.is_finite()
         {
             INPUT_DELAY_MS_BITS.store(ms.clamp(0.0, 50.0).to_bits(), Ordering::Relaxed);
+        }
+        if let Ok(v) = std::env::var("LARP_FRAME_WARP_ORBIT_SCALE")
+            && let Ok(scale) = v.trim().parse::<f32>()
+            && scale.is_finite()
+        {
+            let scale = scale.clamp(0.0, 10.0);
+            ORBIT_SCALE_BITS.store(scale.to_bits(), Ordering::Relaxed);
+            tracing::info!(scale, "frame warp: orbit offset scaled (debug)");
         }
     });
 }
@@ -800,7 +813,7 @@ pub(crate) fn observed_camera_delta(prev: &View, cur: &View) -> (f64, f64, f64) 
 /// Builds a target [`View`] rotated from `rendered` by `(yaw_right_rad, pitch_up_rad)`.
 #[cfg(test)]
 fn build_target_view(rendered: &View, yaw: f64, pitch: f64) -> View {
-    orbit_view(rendered, yaw, pitch, [0.0; 3])
+    orbit_view(rendered, yaw, pitch, [0.0; 3], MAX_ORBIT_SHIFT)
 }
 
 /// Longest camera move an orbit warp may add, metres. A 1.3 deg turn around
@@ -809,7 +822,7 @@ const MAX_ORBIT_SHIFT: f64 = 0.3;
 
 /// The rendered camera turned by `(yaw_right_rad, pitch_up_rad)` around the
 /// pivot `offset` (camera axes right, up, back; zero turns it in place).
-fn orbit_view(rendered: &View, yaw_right_rad: f64, pitch_up_rad: f64, offset: [f64; 3]) -> View {
+fn orbit_view(rendered: &View, yaw_right_rad: f64, pitch_up_rad: f64, offset: [f64; 3], max_shift: f64) -> View {
     let right0 = [rendered.to_world[0][0], rendered.to_world[0][1], rendered.to_world[0][2]];
     let up0 = [rendered.to_world[1][0], rendered.to_world[1][1], rendered.to_world[1][2]];
     let back0 = [rendered.to_world[2][0], rendered.to_world[2][1], rendered.to_world[2][2]];
@@ -832,7 +845,7 @@ fn orbit_view(rendered: &View, yaw_right_rad: f64, pitch_up_rad: f64, offset: [f
     let back2 = [-fwd2[0], -fwd2[1], -fwd2[2]];
 
     // Keep the fitted pivot (the player) where it is on screen.
-    let shift = orbit::pivot_shift([right0, up0, back0], [right2, up2, back2], offset, MAX_ORBIT_SHIFT);
+    let shift = orbit::pivot_shift([right0, up0, back0], [right2, up2, back2], offset, max_shift);
     let pos0 = std::array::from_fn(|i| pos0[i] + shift[i]);
     let to_world = [
         [right2[0], right2[1], right2[2], 0.0],
@@ -1472,7 +1485,9 @@ pub(crate) fn record_warp(
     }
     let output = eng.output.as_ref()?.clone();
 
-    let target_view = orbit_view(&inputs.view, dyaw, dpitch, pred.orbit.effective);
+    let orbit_scale = f64::from(f32::from_bits(ORBIT_SCALE_BITS.load(Ordering::Relaxed)));
+    let target_view = orbit_view(&inputs.view, dyaw, dpitch, pred.orbit.effective.map(|v| v * orbit_scale),
+        MAX_ORBIT_SHIFT * orbit_scale.max(1.0));
 
     eng.frame_counter = eng.frame_counter.wrapping_add(1);
     if eng.timer.is_none() {
@@ -1666,7 +1681,7 @@ mod tests {
         let mut v = test_view([15.0, 10.0, 2.0], 0.0, 0.0);
         let pivot = |v: &View, i: usize| v.to_world[3][i] - (0..3).map(|k| offset[k] * v.to_world[k][i]).sum::<f64>();
         for _ in 0..12 {
-            let next = orbit_view(&v, 0.01, 0.003, offset);
+            let next = orbit_view(&v, 0.01, 0.003, offset, MAX_ORBIT_SHIFT);
             for i in 0..3 {
                 assert!((pivot(&v, i) - pivot(&next, i)).abs() < 1e-9);
                 assert!((dot3(axis(&next, 3), axis(&next, i)) + next.from_world[3][i]).abs() < 1e-9);
@@ -1674,7 +1689,7 @@ mod tests {
             v = next;
         }
         // A fast turn around a far pivot is bounded.
-        let far = orbit_view(&v, 0.2, 0.1, [0.0, 0.0, 8.0]);
+        let far = orbit_view(&v, 0.2, 0.1, [0.0, 0.0, 8.0], MAX_ORBIT_SHIFT);
         assert!(observed_camera_delta(&v, &far).2 <= MAX_ORBIT_SHIFT + 1e-9);
     }
 
