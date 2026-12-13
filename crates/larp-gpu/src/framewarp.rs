@@ -69,6 +69,10 @@ static INPUT_DELAY_MS_BITS: AtomicU32 = AtomicU32::new(0.0f32.to_bits());
 /// before the orbit fit; 5 = exaggerated, to see whether the runtime moves
 /// the picture for the camera's translation at all.
 static ORBIT_SCALE_BITS: AtomicU32 = AtomicU32::new(1.0f32.to_bits());
+/// When to hand NGX the cameras as `Latewarp.MatrixBuffer`, which selects its
+/// scatter path (`LARP_FRAME_WARP_SCATTER`): 0 = when the warp moves the
+/// camera (default), 1 = always, 2 = never (single gather under 2 deg).
+static SCATTER: AtomicU8 = AtomicU8::new(0);
 
 /// Lock states:
 /// - `BLOCK_LOCKED`: set by `mouselook` when `LookInputBlock` locks camera look (cutscenes/minigames).
@@ -130,6 +134,15 @@ pub fn init_from_env() {
             let scale = scale.clamp(0.0, 10.0);
             ORBIT_SCALE_BITS.store(scale.to_bits(), Ordering::Relaxed);
             tracing::info!(scale, "frame warp: orbit offset scaled (debug)");
+        }
+        if let Ok(v) = std::env::var("LARP_FRAME_WARP_SCATTER") {
+            let mode = match v.trim().to_ascii_lowercase().as_str() {
+                "1" | "on" | "always" => 1,
+                "0" | "off" | "never" => 2,
+                _ => 0,
+            };
+            SCATTER.store(mode, Ordering::Relaxed);
+            tracing::info!(mode = v.trim(), "frame warp: scatter path override (debug)");
         }
     });
 }
@@ -983,7 +996,7 @@ impl NgxLatewarpState {
         }
         tracing::info!(
             dll = %latewarp_dll_path().unwrap_or_default().display(),
-            "frame warp: NVIDIA Reflex 2 NGX backend initialized (feature 15, 4-matrix gather path)"
+            "frame warp: NVIDIA Reflex 2 NGX backend initialized (feature 15)"
         );
         Some(Self {
             params,
@@ -1021,6 +1034,7 @@ impl NgxLatewarpState {
         depth_inverted: bool,
         target: &View,
         rendered: &View,
+        matrix_buffer: Option<&ID3D12Resource>,
     ) -> bool {
         if self.failed {
             return false;
@@ -1068,9 +1082,10 @@ impl NgxLatewarpState {
             );
         }
 
-        // Populate the 4 row-major camera matrices and leave `Latewarp.MatrixBuffer`
-        // null so `nvngx_latewarp.dll` selects Kernel D (clean single-pass gather,
-        // no scatter holes or blue-noise dither) whenever rotation < 2.0 deg.
+        // The 4 row-major camera matrices. With `Latewarp.MatrixBuffer` null,
+        // `nvngx_latewarp.dll` uses its single gather (kernel D) whenever the
+        // rotation is under 2.0 deg; with a buffer (see `MatrixRing`) it reads
+        // the cameras from there and always scatters.
         self.mats[0] = to_f32_16(&target.from_world);
         self.mats[1] = to_f32_16(&target.to_clip);
         self.mats[2] = to_f32_16(&rendered.from_world);
@@ -1083,7 +1098,10 @@ impl NgxLatewarpState {
         map.set_resource(c"Latewarp.UIColorAlpha", std::ptr::null_mut());
         map.set_resource(c"MotionVectors", std::ptr::null_mut());
         map.set_resource(c"Latewarp.NoWarpMask", std::ptr::null_mut());
-        map.set_resource(c"Latewarp.MatrixBuffer", std::ptr::null_mut());
+        map.set_resource(
+            c"Latewarp.MatrixBuffer",
+            matrix_buffer.map_or(std::ptr::null_mut(), |b| b.as_raw()),
+        );
 
         map.set_pointer(c"Latewarp.WorldToViewMatrix", self.mats[0].as_ptr().cast());
         map.set_pointer(c"Latewarp.ViewToClipMatrix", self.mats[1].as_ptr().cast());
@@ -1164,6 +1182,96 @@ impl Drop for NgxLatewarpState {
             // SAFETY: params allocated by `ngx.allocate`.
             unsafe { (ngx.destroy)(self.params) };
         }
+    }
+}
+
+/// Slots of [`MatrixRing`], used in turn: more than the frames VODKA keeps
+/// in flight, so the card never reads a slot the CPU is rewriting.
+const MATRIX_SLOTS: usize = 8;
+
+/// `Latewarp.MatrixBuffer`s: 128 bytes each, `[M, inverse(M)]` with M =
+/// target clip to rendered clip, read by the card when it runs the warp.
+///
+/// Passing one makes `nvngx_latewarp.dll` scatter the picture forward
+/// (nearest surface wins; what the move reveals keeps the un-warped pixel,
+/// with a dithered edge). Without one, under 2 deg it gathers instead: each
+/// output pixel takes the depth at its own position and samples the picture
+/// where that depth lands. Once the camera moves (the third-person orbit),
+/// the background beside a near object then lands on the object and copies
+/// it: the player shows twice. Measured in VODKA in third person, and see
+/// chasmlol/reflex2-warp-lab docs/FINDINGS.md (A4, A5, A7).
+struct MatrixRing {
+    slots: Vec<(ID3D12Resource, *mut f32)>,
+    next: usize,
+}
+
+// SAFETY: accessed strictly under `ENGINE` mutex.
+unsafe impl Send for MatrixRing {}
+
+impl MatrixRing {
+    fn new(device: &ID3D12Device) -> Option<Self> {
+        let heap = D3D12_HEAP_PROPERTIES {
+            Type: D3D12_HEAP_TYPE_UPLOAD,
+            ..Default::default()
+        };
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+            Width: 256,
+            Height: 1,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: DXGI_FORMAT_UNKNOWN,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            ..Default::default()
+        };
+        let mut slots = Vec::with_capacity(MATRIX_SLOTS);
+        for _ in 0..MATRIX_SLOTS {
+            let mut buffer: Option<ID3D12Resource> = None;
+            // SAFETY: plain upload buffer creation.
+            unsafe {
+                device.CreateCommittedResource(
+                    &heap,
+                    D3D12_HEAP_FLAG_NONE,
+                    &desc,
+                    D3D12_RESOURCE_STATE_GENERIC_READ,
+                    None,
+                    &mut buffer,
+                )
+            }
+            .ok()?;
+            let buffer = buffer?;
+            let mut ptr: *mut c_void = std::ptr::null_mut();
+            let nothing_read = D3D12_RANGE { Begin: 0, End: 0 };
+            // SAFETY: persistent write-only mapping of an upload buffer.
+            unsafe { buffer.Map(0, Some(&nothing_read), Some(&mut ptr)) }.ok()?;
+            if ptr.is_null() {
+                return None;
+            }
+            slots.push((buffer, ptr.cast::<f32>()));
+        }
+        Some(Self { slots, next: 0 })
+    }
+
+    /// Writes the next slot for a warp from `rendered` to `target`.
+    fn write(&mut self, target: &View, rendered: &View) -> Option<ID3D12Resource> {
+        let m = to_f32_16(&target.clip_to_clip_of(rendered));
+        let inverse = to_f32_16(&rendered.clip_to_clip_of(target));
+        if !m.iter().chain(&inverse).all(|v| v.is_finite()) {
+            return None;
+        }
+        let (buffer, ptr) = &self.slots[self.next];
+        self.next = (self.next + 1) % self.slots.len();
+        // SAFETY: 256-byte mapped slot, last read by the card MATRIX_SLOTS
+        // warps ago; 32 floats = 128 bytes.
+        unsafe {
+            std::ptr::copy_nonoverlapping(m.as_ptr(), *ptr, 16);
+            std::ptr::copy_nonoverlapping(inverse.as_ptr(), ptr.add(16), 16);
+        }
+        Some(buffer.clone())
     }
 }
 
@@ -1292,6 +1400,8 @@ struct FrameWarpEngine {
     out_size: [u32; 2],
     out_fmt: DXGI_FORMAT,
     timer: Option<GpuTimer>,
+    /// `None` until first needed; `Some(None)` if it could not be made.
+    matrices: Option<Option<MatrixRing>>,
     frame_counter: u64,
     last_log: Option<Instant>,
 }
@@ -1308,6 +1418,7 @@ impl FrameWarpEngine {
             out_size: [0, 0],
             out_fmt: DXGI_FORMAT_UNKNOWN,
             timer: None,
+            matrices: None,
             frame_counter: 0,
             last_log: None,
         }
@@ -1523,6 +1634,30 @@ pub(crate) fn record_warp(
         }
     }
 
+    // Scatter whenever the warp moves the camera (see `MatrixRing`).
+    let moved = (0..3).map(|i| (target_view.to_world[3][i] - inputs.view.to_world[3][i]).powi(2)).sum::<f64>();
+    let scatter = match SCATTER.load(Ordering::Relaxed) {
+        1 => true,
+        2 => false,
+        _ => moved > 1e-8,
+    };
+    let matrix_buffer = if scatter {
+        eng.matrices
+            .get_or_insert_with(|| {
+                let ring = MatrixRing::new(&host.device);
+                if ring.is_none() {
+                    tracing::warn!("frame warp: could not create the camera buffers; gathering instead");
+                }
+                ring
+            })
+            .as_mut()
+            .and_then(|ring| ring.write(&target_view, &inputs.view))
+    } else {
+        None
+    };
+    if TRACE.load(Ordering::Relaxed) {
+        tracing::info!(scatter = matrix_buffer.is_some(), moved_m = moved.sqrt(), "frame warp: path");
+    }
     let ok = eng.ngx.as_mut().is_some_and(|ngx| {
         ngx.evaluate(
             list,
@@ -1534,6 +1669,7 @@ pub(crate) fn record_warp(
             inputs.depth_inverted,
             &target_view,
             &inputs.view,
+            matrix_buffer.as_ref(),
         )
     });
 
