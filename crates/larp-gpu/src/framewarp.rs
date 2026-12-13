@@ -18,6 +18,8 @@ use windows::core::Interface;
 use crate::dlssfg::View;
 use crate::host::Host;
 
+mod orbit;
+
 /// NVIDIA NGX Feature ID 15 (`NVSDK_NGX_Feature_Reserved15` = Reflex 2 Latewarp).
 const NGX_FEATURE_LATEWARP: i32 = 15;
 
@@ -86,6 +88,10 @@ fn look_locked() -> bool {
 static LAST_GPU_US: AtomicU32 = AtomicU32::new(0);
 static LAST_AGE_MS_X10: AtomicU32 = AtomicU32::new(0);
 static LAST_WARP_DEG_X100: AtomicU32 = AtomicU32::new(0);
+/// Fitted third-person orbit distance in cm (`u32::MAX` = not a third-person
+/// camera on foot) and how much of it the warp uses, in percent.
+static LAST_ORBIT_CM: AtomicU32 = AtomicU32::new(u32::MAX);
+static LAST_ORBIT_PCT: AtomicU8 = AtomicU8::new(0);
 /// `0` = idle/armed, `1` = NVIDIA Reflex 2 (NGX) active.
 static ACTIVE_BACKEND: AtomicU8 = AtomicU8::new(0);
 static TRUSTED_NOW: AtomicBool = AtomicBool::new(false);
@@ -165,6 +171,9 @@ pub(crate) struct OverlayStats {
     pub(crate) age_ms: f32,
     pub(crate) warp_deg: f32,
     pub(crate) warped_frames: u64,
+    /// Third person on foot: fitted pivot distance (m) and the share of it
+    /// the warp uses (percent). `None` in first person and vehicles.
+    pub(crate) orbit: Option<(f32, u8)>,
 }
 
 /// Lock-free live snapshot for the expanded overlay (`None` when Frame Warp is Off).
@@ -183,6 +192,10 @@ pub(crate) fn overlay_stats() -> Option<OverlayStats> {
         age_ms: LAST_AGE_MS_X10.load(Ordering::Relaxed) as f32 / 10.0,
         warp_deg: LAST_WARP_DEG_X100.load(Ordering::Relaxed) as f32 / 100.0,
         warped_frames: WARPED_FRAMES.load(Ordering::Relaxed),
+        orbit: match LAST_ORBIT_CM.load(Ordering::Relaxed) {
+            u32::MAX => None,
+            cm => Some((cm as f32 / 100.0, LAST_ORBIT_PCT.load(Ordering::Relaxed))),
+        },
     })
 }
 
@@ -471,7 +484,7 @@ struct PoseTracker {
     consumed: ConsumedInput,
     live_mouse: (i64, i64),
     correction: [f64; 2],
-    orbit: Orbit,
+    orbit: orbit::OrbitFit,
     latest: Option<(View, ConsumedInput)>,
     budget: f64,
     mouse_history: VecDeque<MouseSample>,
@@ -495,7 +508,7 @@ impl PoseTracker {
             consumed: ConsumedInput::default(),
             live_mouse: (0, 0),
             correction: [0.0; 2],
-            orbit: Orbit::default(),
+            orbit: orbit::OrbitFit::default(),
             latest: None,
             budget: 0.7,
             mouse_history: VecDeque::with_capacity(512),
@@ -571,7 +584,7 @@ impl PoseTracker {
             || yaw.hypot(pitch) > 0.61 || jump > 6.0 || (v.fov - view.fov).abs() > 0.12
             || dot3(axis(&v, 1), axis(view, 1)) < 0.9
         {
-            self.orbit = Orbit::default();
+            self.orbit = orbit::OrbitFit::default();
             self.correction = [0.0; 2];
             for a in [&mut self.mouse_yaw, &mut self.mouse_pitch, &mut self.stick_yaw, &mut self.stick_pitch] {
                 a.reset();
@@ -590,9 +603,12 @@ impl PoseTracker {
             self.stick_yaw.measure(stick[0], yaw);
             self.stick_pitch.measure(stick[1], pitch);
         }
-        let input_turn = mouse != [0.0; 2] || stick != [0.0; 2];
-        if !c.first && !c.vehicle {
-            self.orbit.observe(&v, view, input_turn);
+        // Third person on foot: fit the camera's offset from its pivot
+        // (the player) and the pivot's own motion, every frame, turning or
+        // not. See `orbit`.
+        let on_foot_third = !c.first && !c.vehicle;
+        if on_foot_third {
+            self.orbit.observe(&v.to_world, &view.to_world, dt as f64 * 1e-9);
         }
         // Prefer a newer validated viewport if the render thread has advanced.
         // Its consumed watermark replaces the old one for the residual only.
@@ -652,7 +668,8 @@ impl PoseTracker {
         }
         let trusted = newer.is_some() || [&self.mouse_yaw, &self.mouse_pitch, &self.stick_yaw, &self.stick_pitch]
             .iter().any(|a| a.weighted_scale() != 0.0);
-        Prediction { turn: self.correction, radius: self.orbit.effective(), trusted,
+        let orbit = if on_foot_third { self.orbit.stats() } else { orbit::OrbitStats::default() };
+        Prediction { turn: self.correction, orbit, on_foot_third, trusted,
             age_ms: if ts == 0 { 0.0 } else { (now.saturating_sub(ts) as f64 * 1e-6).min(100.0) },
             observed, error, raw, newer: newer.is_some() }
     }
@@ -672,7 +689,8 @@ pub(crate) fn publish_view(view: Option<View>, c: ConsumedInput) {
 #[derive(Default)]
 struct Prediction {
     turn: [f64; 2],
-    radius: f64,
+    orbit: orbit::OrbitStats,
+    on_foot_third: bool,
     age_ms: f64,
     trusted: bool,
     observed: [f64; 2],
@@ -689,43 +707,6 @@ fn radial_clamp(turn: [f64; 2], limit: f64) -> [f64; 2] {
 
 fn axis(v: &View, row: usize) -> [f64; 3] {
     std::array::from_fn(|i| v.to_world[row][i])
-}
-
-// For an orbit around a fixed pivot, position = pivot + radius * camera_back.
-// Reject poorly explained translation and inconsistent radius estimates.
-#[derive(Default)]
-struct Orbit {
-    radius: f64,
-    confidence: f64,
-}
-
-impl Orbit {
-    fn observe(&mut self, prev: &View, cur: &View, driven: bool) {
-        let back = std::array::from_fn(|i| cur.to_world[2][i] - prev.to_world[2][i]);
-        let moved = std::array::from_fn(|i| cur.to_world[3][i] - prev.to_world[3][i]);
-        let angle_sq = dot3(back, back);
-        if !driven || angle_sq < 0.003_f64.powi(2) {
-            if dot3(moved, moved) > 0.0004 { self.confidence *= 0.65; }
-            return;
-        }
-        let r = dot3(moved, back) / angle_sq;
-        let residual = std::array::from_fn(|i| moved[i] - r * back[i]);
-        if !(0.45..=6.0).contains(&r) || dot3(residual, residual) > 0.12 * dot3(moved, moved) {
-            self.confidence *= 0.55;
-        } else if self.confidence < 0.05 {
-            self.radius = r;
-            self.confidence = 0.1;
-        } else if (r - self.radius).abs() > 0.35 * self.radius {
-            self.confidence *= 0.5;
-        } else {
-            self.radius += (r - self.radius) * 0.18;
-            self.confidence = (self.confidence + 0.14).min(1.0);
-        }
-    }
-
-    fn effective(&self) -> f64 {
-        self.radius * ((self.confidence - 0.25) / 0.75).clamp(0.0, 1.0)
-    }
 }
 
 static POSE: LazyPose = LazyPose::new();
@@ -819,11 +800,18 @@ pub(crate) fn observed_camera_delta(prev: &View, cur: &View) -> (f64, f64, f64) 
 /// Builds a target [`View`] rotated from `rendered` by `(yaw_right_rad, pitch_up_rad)`.
 #[cfg(test)]
 fn build_target_view(rendered: &View, yaw: f64, pitch: f64) -> View {
-    orbit_view(rendered, yaw, pitch, 0.0)
+    orbit_view(rendered, yaw, pitch, [0.0; 3])
 }
 
-fn orbit_view(rendered: &View, yaw_right_rad: f64, pitch_up_rad: f64, radius: f64) -> View {
+/// Longest camera move an orbit warp may add, metres. A 1.3 deg turn around
+/// a pivot 8 m away (the fit's limit) is 18 cm.
+const MAX_ORBIT_SHIFT: f64 = 0.3;
+
+/// The rendered camera turned by `(yaw_right_rad, pitch_up_rad)` around the
+/// pivot `offset` (camera axes right, up, back; zero turns it in place).
+fn orbit_view(rendered: &View, yaw_right_rad: f64, pitch_up_rad: f64, offset: [f64; 3]) -> View {
     let right0 = [rendered.to_world[0][0], rendered.to_world[0][1], rendered.to_world[0][2]];
+    let up0 = [rendered.to_world[1][0], rendered.to_world[1][1], rendered.to_world[1][2]];
     let back0 = [rendered.to_world[2][0], rendered.to_world[2][1], rendered.to_world[2][2]];
     let fwd0 = [-back0[0], -back0[1], -back0[2]];
     let pos0 = [rendered.to_world[3][0], rendered.to_world[3][1], rendered.to_world[3][2]];
@@ -843,11 +831,9 @@ fn orbit_view(rendered: &View, yaw_right_rad: f64, pitch_up_rad: f64, radius: f6
     let right2 = norm3(cross3(fwd2, up2));
     let back2 = [-fwd2[0], -fwd2[1], -fwd2[2]];
 
-    // Keep the inferred pivot stationary. Bound translation at 5 cm even
-    // if a noisy radius estimate coincides with a fast turn.
-    let shift = std::array::from_fn(|i| radius * (back2[i] - back0[i]));
-    let gain = 0.05 / dot3(shift, shift).sqrt().max(0.05);
-    let pos0 = std::array::from_fn(|i| pos0[i] + gain * shift[i]);
+    // Keep the fitted pivot (the player) where it is on screen.
+    let shift = orbit::pivot_shift([right0, up0, back0], [right2, up2, back2], offset, MAX_ORBIT_SHIFT);
+    let pos0 = std::array::from_fn(|i| pos0[i] + shift[i]);
     let to_world = [
         [right2[0], right2[1], right2[2], 0.0],
         [up2[0], up2[1], up2[2], 0.0],
@@ -1452,11 +1438,21 @@ pub(crate) fn record_warp(
     let age_ms = pred.age_ms;
     LAST_AGE_MS_X10.store((age_ms * 10.0).round() as u32, Ordering::Relaxed);
     LAST_WARP_DEG_X100.store((turn_deg * 100.0).round() as u32, Ordering::Relaxed);
+    if pred.on_foot_third {
+        let [r, _, b] = pred.orbit.raw;
+        LAST_ORBIT_CM.store((r.hypot(b) * 100.0).round().clamp(0.0, 10_000.0) as u32, Ordering::Relaxed);
+        LAST_ORBIT_PCT.store((pred.orbit.confidence * 100.0).round() as u8, Ordering::Relaxed);
+    } else {
+        LAST_ORBIT_CM.store(u32::MAX, Ordering::Relaxed);
+    }
     if TRACE.load(Ordering::Relaxed) {
         tracing::info!(frame_ns = c.frame_ns, mouse_ns = c.mouse_ts, pad_ns = c.stick_ts,
             first = c.first, vehicle = c.vehicle, observed = ?pred.observed, raw = ?pred.raw,
-            applied = ?pred.turn, next_frame_residual = ?pred.error, radius = pred.radius,
-            newer = pred.newer, age_ms, "frame warp: camera trace (radians)");
+            applied = ?pred.turn, next_frame_residual = ?pred.error,
+            orbit_fit = ?pred.orbit.raw, orbit_used = ?pred.orbit.effective,
+            orbit_confidence = pred.orbit.confidence, orbit_fit_error = pred.orbit.fit_error,
+            orbit_sigma = ?pred.orbit.sigma, newer = pred.newer, age_ms,
+            "frame warp: camera trace (radians, metres)");
     }
 
     if turn_deg < 0.02 {
@@ -1476,7 +1472,7 @@ pub(crate) fn record_warp(
     }
     let output = eng.output.as_ref()?.clone();
 
-    let target_view = orbit_view(&inputs.view, dyaw, dpitch, pred.radius);
+    let target_view = orbit_view(&inputs.view, dyaw, dpitch, pred.orbit.effective);
 
     eng.frame_counter = eng.frame_counter.wrapping_add(1);
     if eng.timer.is_none() {
@@ -1665,26 +1661,21 @@ mod tests {
     }
 
     #[test]
-    fn orbit_preserves_pivot_and_rejects_unrelated_translation() {
+    fn orbit_view_keeps_the_fitted_pivot_fixed() {
+        let offset = [0.45, 0.35, 2.8];
         let mut v = test_view([15.0, 10.0, 2.0], 0.0, 0.0);
-        let mut orbit = Orbit::default();
+        let pivot = |v: &View, i: usize| v.to_world[3][i] - (0..3).map(|k| offset[k] * v.to_world[k][i]).sum::<f64>();
         for _ in 0..12 {
-            let next = orbit_view(&v, 0.01, 0.003, 3.0);
+            let next = orbit_view(&v, 0.01, 0.003, offset);
             for i in 0..3 {
-                let pivot = |v: &View| v.to_world[3][i] - 3.0 * v.to_world[2][i];
-                assert!((pivot(&v) - pivot(&next)).abs() < 1e-9);
+                assert!((pivot(&v, i) - pivot(&next, i)).abs() < 1e-9);
                 assert!((dot3(axis(&next, 3), axis(&next, i)) + next.from_world[3][i]).abs() < 1e-9);
             }
-            orbit.observe(&v, &next, true);
             v = next;
         }
-        assert!((orbit.effective() - 3.0).abs() < 1e-8);
-        let mut bad = orbit_view(&v, 0.01, 0.0, 0.0);
-        bad.to_world[3][2] += 0.5;
-        for _ in 0..3 { orbit.observe(&v, &bad, true); }
-        assert_eq!(orbit.effective(), 0.0);
-        let far = orbit_view(&v, 0.2, 0.1, 5.5);
-        assert!(observed_camera_delta(&v, &far).2 <= 0.050001);
+        // A fast turn around a far pivot is bounded.
+        let far = orbit_view(&v, 0.2, 0.1, [0.0, 0.0, 8.0]);
+        assert!(observed_camera_delta(&v, &far).2 <= MAX_ORBIT_SHIFT + 1e-9);
     }
 
     #[test]
@@ -1722,7 +1713,7 @@ mod tests {
         tracker.push_mouse(48_000_000, 20, 0);
         let pred = tracker.predict(&build_target_view(&v, 0.01, 0.0), c2, 51_000_000, 0, false);
         assert!(pred.newer && (pred.raw[0] - 0.01).abs() < 1e-8);
-        assert!(pred.turn[0] > 0.0 && pred.radius == 0.0);
+        assert!(pred.turn[0] > 0.0 && pred.orbit.effective == [0.0; 3] && !pred.on_foot_third);
         assert_eq!(tracker.predict(&v, c3, 52_000_000, 0, true).turn, [0.0; 2]);
     }
 

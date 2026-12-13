@@ -839,9 +839,9 @@ mod sampler {
         }
     }
 
-    /// Formats 1–2 compact Reflex 2 Frame Warp rows guaranteed to fit in [`COLUMNS`] (30).
+    /// Formats 1–4 compact Reflex 2 Frame Warp rows guaranteed to fit in [`COLUMNS`] (30).
     fn framewarp_rows(fw: crate::framewarp::OverlayStats) -> Vec<(&'static str, String, Tone)> {
-        let mut out = Vec::with_capacity(2);
+        let mut out = Vec::with_capacity(4);
         if fw.missing_dll {
             out.push(("frame warp", "no latewarp DLL".into(), Tone::Fixed));
             return out;
@@ -858,6 +858,12 @@ mod sampler {
         out.push(("input age", format!("{:.1} ms", fw.age_ms), Tone::Value));
         let gpu_ms = fw.gpu_us as f64 / 1000.0;
         out.push(("warp gpu", format!("{gpu_ms:.2} ms  {:.1} deg", fw.warp_deg), Tone::Value));
+        // Third person: how far the camera sits from the player, as fitted,
+        // and how much of that the warp trusts (0% = turns in place).
+        if let Some((metres, pct)) = fw.orbit {
+            let value = if pct == 0 { "learning".to_owned() } else { format!("{metres:.1} m  {pct}%") };
+            out.push(("orbit", value, Tone::Value));
+        }
         out
     }
 
@@ -919,6 +925,7 @@ mod sampler {
                     age_ms: 0.0,
                     warp_deg: 0.0,
                     warped_frames: 0,
+                    orbit: None,
                 },
                 OverlayStats {
                     backend: 0,
@@ -928,6 +935,7 @@ mod sampler {
                     age_ms: 0.0,
                     warp_deg: 0.0,
                     warped_frames: 0,
+                    orbit: None,
                 },
                 OverlayStats {
                     backend: 1,
@@ -937,6 +945,17 @@ mod sampler {
                     age_ms: 21.6,
                     warp_deg: 1.4,
                     warped_frames: 100,
+                    orbit: Some((99.9, 100)),
+                },
+                OverlayStats {
+                    backend: 1,
+                    missing_dll: false,
+                    trusted: true,
+                    gpu_us: 120,
+                    age_ms: 21.6,
+                    warp_deg: 1.4,
+                    warped_frames: 100,
+                    orbit: Some((2.8, 0)),
                 },
             ];
             for stats in cases {
